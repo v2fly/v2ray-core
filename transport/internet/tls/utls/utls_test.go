@@ -56,29 +56,35 @@ func clientHello(t *testing.T, config *Config, opts ...security.Option) (alpn, a
 	return alpn, alps, hasALPS
 }
 
-// TestHelloOffersALPSOnlyForItsALPN pins that a ClientHello offers
-// application settings only for protocols its ALPN offers. Chromium adds ALPS
-// for the protocols it puts in ALPN, so a fingerprint with ALPS for h2 keeps
-// it wherever its hello offers h2, and sends no ALPS extension where the
-// hello offers http/1.1 alone, as for WebSocket, or no ALPN at all.
+// TestHelloOffersALPSOnlyForItsALPN pins that the ALPS of a ClientHello
+// follows its ALPN as the imitated browser does. A hello without ALPN carries
+// no ALPS, as BoringSSL sends none without ALPN. From Chromium 122 on, ALPS is
+// added only for the protocols in ALPN, so a hello that offers http/1.1 alone,
+// as for WebSocket, carries no ALPS for h2; fingerprints of earlier versions
+// keep their ALPS for h2 there, as those browsers did.
 func TestHelloOffersALPSOnlyForItsALPN(t *testing.T) {
 	websocket := security.OptionWithALPN{ALPNs: []string{"http/1.1"}}
+	const (
+		offersH2 = iota
+		http11Only
+		noALPN
+	)
 	paths := []struct {
 		name         string
 		forceALPN    ForcedALPN
 		opts         []security.Option
 		nextProtocol []string // the alpn of the TLS settings
-		keepsALPS    bool
+		offers       int
 	}{
-		{"default", ForcedALPN_TRANSPORT_PREFERENCE_TAKE_PRIORITY, nil, nil, true},
-		{"websocket", ForcedALPN_TRANSPORT_PREFERENCE_TAKE_PRIORITY, []security.Option{websocket}, nil, false},
-		{"configured-http11", ForcedALPN_TRANSPORT_PREFERENCE_TAKE_PRIORITY, nil, []string{"http/1.1"}, false},
-		{"configured-h2", ForcedALPN_TRANSPORT_PREFERENCE_TAKE_PRIORITY, []security.Option{websocket}, []string{"h2"}, true},
-		{"no-alpn", ForcedALPN_NO_ALPN, nil, nil, false},
-		{"preset", ForcedALPN_UTLS_PRESET, []security.Option{websocket}, nil, true},
+		{"default", ForcedALPN_TRANSPORT_PREFERENCE_TAKE_PRIORITY, nil, nil, offersH2},
+		{"websocket", ForcedALPN_TRANSPORT_PREFERENCE_TAKE_PRIORITY, []security.Option{websocket}, nil, http11Only},
+		{"configured-http11", ForcedALPN_TRANSPORT_PREFERENCE_TAKE_PRIORITY, nil, []string{"http/1.1"}, http11Only},
+		{"configured-h2", ForcedALPN_TRANSPORT_PREFERENCE_TAKE_PRIORITY, []security.Option{websocket}, []string{"h2"}, offersH2},
+		{"no-alpn", ForcedALPN_NO_ALPN, nil, nil, noALPN},
+		{"preset", ForcedALPN_UTLS_PRESET, []security.Option{websocket}, nil, offersH2},
 	}
-	withALPS := 0
-	for name := range clientHelloIDMap {
+	filtering, keeping := 0, 0
+	for name, preset := range clientHelloIDMap {
 		if strings.HasPrefix(name, "randomized") {
 			continue // every hello draws its own extensions
 		}
@@ -91,24 +97,66 @@ func TestHelloOffersALPSOnlyForItsALPN(t *testing.T) {
 		}
 		// What the fingerprint itself sends.
 		_, presetALPS, presetHasALPS := hello(ForcedALPN_UTLS_PRESET, nil)
+		// Of the fingerprints, chrome_auto alone imitates Chromium 122 or
+		// later.
+		perProtocol := name == "chrome_auto"
+		if got := filtersALPSByALPN(preset); got != perProtocol {
+			t.Errorf("%s: filters ALPS by ALPN: %v, want %v", name, got, perProtocol)
+		}
 		if presetHasALPS {
-			withALPS++
+			if perProtocol {
+				filtering++
+			} else {
+				keeping++
+			}
 		}
 		for _, path := range paths {
 			alpn, alps, hasALPS := hello(path.forceALPN, path.nextProtocol, path.opts...)
-			for _, protocol := range alps {
-				if !slices.Contains(alpn, protocol) {
-					t.Errorf("%s/%s: ALPS for %q, ALPN %q", path.name, name, protocol, alpn)
+			if perProtocol {
+				for _, protocol := range alps {
+					if !slices.Contains(alpn, protocol) {
+						t.Errorf("%s/%s: ALPS for %q, ALPN %q", path.name, name, protocol, alpn)
+					}
 				}
 			}
-			if want := presetHasALPS && path.keepsALPS; hasALPS != want {
+			want := presetHasALPS && (path.offers == offersH2 || path.offers == http11Only && !perProtocol)
+			if hasALPS != want {
 				t.Errorf("%s/%s: ALPS extension present: %v, want %v, ALPN %q", path.name, name, hasALPS, want, alpn)
 			} else if want && !slices.Equal(alps, presetALPS) {
 				t.Errorf("%s/%s: ALPS %q, fingerprint has %q", path.name, name, alps, presetALPS)
 			}
 		}
 	}
-	if withALPS == 0 {
-		t.Error("no fingerprint offers ALPS")
+	// Both rules must be exercised.
+	if filtering == 0 || keeping == 0 {
+		t.Errorf("fingerprints with ALPS: %d filter it by ALPN, %d keep it", filtering, keeping)
+	}
+}
+
+// TestFiltersALPSByALPN pins the version from which Chromium adds ALPS only
+// for the protocols it offers in ALPN.
+func TestFiltersALPSByALPN(t *testing.T) {
+	for _, test := range []struct {
+		preset utls.ClientHelloID
+		want   bool
+	}{
+		{utls.HelloChrome_102, false},
+		{utls.HelloChrome_120, false},
+		{utls.HelloChrome_120_PQ, false},
+		{utls.ClientHelloID{Client: "Chrome", Version: "121"}, false},
+		{utls.ClientHelloID{Client: "Chrome", Version: "122"}, true},
+		{utls.ClientHelloID{Client: "Chrome", Version: "122_PQ"}, true},
+		{utls.HelloChrome_133, true},
+		{utls.ClientHelloID{Client: "Chrome", Version: ""}, false},
+		{utls.ClientHelloID{Client: "Chrome", Version: "PQ"}, false},
+		{utls.HelloEdge_106, false},
+		{utls.ClientHelloID{Client: "Edge", Version: "122"}, true},
+		{utls.HelloQQ_11_1, false},
+		{utls.Hello360_11_0, false},
+		{utls.HelloRandomized, false},
+	} {
+		if got := filtersALPSByALPN(&test.preset); got != test.want {
+			t.Errorf("%s %s: %v, want %v", test.preset.Client, test.preset.Version, got, test.want)
+		}
 	}
 }
