@@ -3,6 +3,7 @@ package utls
 import (
 	"context"
 	systls "crypto/tls"
+	"slices"
 
 	utls "github.com/refraction-networking/utls"
 
@@ -79,6 +80,7 @@ func (e Engine) Client(conn net.Conn, opts ...security.Option) (security.Conn, e
 				}
 			}
 		}
+		keepALPSWithinALPN(utlsClientConn)
 	}
 
 	err = utlsClientConn.BuildHandshakeState()
@@ -91,6 +93,43 @@ func (e Engine) Client(conn net.Conn, opts ...security.Option) (security.Conn, e
 		return nil, newError("unable to finish utls handshake").Base(err)
 	}
 	return uTLSClientConnection{utlsClientConn}, nil
+}
+
+// keepALPSWithinALPN leaves application settings only for protocols the
+// hello offers in ALPN, and no ALPS extension when none is left. Chromium adds
+// ALPS for the protocols it puts in ALPN, and BoringSSL sends no extension
+// without one, so a hello that offers http/1.1 alone, like the one of a
+// WebSocket dialer, or no ALPN at all carries no ALPS for h2.
+func keepALPSWithinALPN(uConn *utls.UConn) {
+	var alpn []string
+	for _, extension := range uConn.Extensions {
+		if alpnExtension, ok := extension.(*utls.ALPNExtension); ok {
+			alpn = alpnExtension.AlpnProtocols
+			break
+		}
+	}
+	intersectWithALPNOffered := func(protocols []string) []string {
+		return slices.DeleteFunc(slices.Clone(protocols), func(protocol string) bool {
+			return !slices.Contains(alpn, protocol)
+		})
+	}
+	extensions := make([]utls.TLSExtension, 0, len(uConn.Extensions))
+	for _, extension := range uConn.Extensions {
+		switch settings := extension.(type) {
+		case *utls.ApplicationSettingsExtension:
+			settings.SupportedProtocols = intersectWithALPNOffered(settings.SupportedProtocols)
+			if len(settings.SupportedProtocols) == 0 {
+				continue
+			}
+		case *utls.ApplicationSettingsExtensionNew:
+			settings.SupportedProtocols = intersectWithALPNOffered(settings.SupportedProtocols)
+			if len(settings.SupportedProtocols) == 0 {
+				continue
+			}
+		}
+		extensions = append(extensions, extension)
+	}
+	uConn.Extensions = extensions
 }
 
 type uTLSClientConnection struct {
