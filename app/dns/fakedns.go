@@ -43,11 +43,17 @@ func (*FakeDNSEngine) Type() interface{} {
 
 // Start implements common.Runnable.
 func (f *FakeDNSEngine) Start() error {
+	if f == nil || f.fakeHolders == nil {
+		return nil
+	}
 	return f.fakeHolders.Start()
 }
 
 // Close implements common.Closable.
 func (f *FakeDNSEngine) Close() error {
+	if f == nil || f.fakeHolders == nil {
+		return nil
+	}
 	return f.fakeHolders.Close()
 }
 
@@ -58,27 +64,42 @@ func (f *FakeDNSEngine) GetFakeIPForDomain(domain string) []net.Address {
 
 // GetDomainFromFakeDNS implements dns.FakeDNSEngine.
 func (f *FakeDNSEngine) GetDomainFromFakeDNS(ip net.Address) string {
+	if f == nil || f.fakeHolders == nil {
+		return ""
+	}
 	return f.fakeHolders.GetDomainFromFakeDNS(ip)
 }
 
 // IsIPInIPPool implements dns.FakeDNSEngineRev0.
 func (f *FakeDNSEngine) IsIPInIPPool(ip net.Address) bool {
+	if f == nil || f.fakeHolders == nil {
+		return false
+	}
 	return f.fakeHolders.IsIPInIPPool(ip)
 }
 
 // GetFakeIPForDomain3 implements dns.FakeDNSEngineRev0.
 func (f *FakeDNSEngine) GetFakeIPForDomain3(domain string, IPv4 bool, IPv6 bool) []net.Address { // nolint: gocritic
+	if f == nil {
+		return nil
+	}
 	option := dns.IPOption{IPv4Enable: IPv4, IPv6Enable: IPv6, FakeEnable: true}
-	for _, client := range f.dns.sortClients(domain, option) {
-		fakeServer, ok := client.fakeDNS.(*FakeDNSServer)
-		if !ok {
-			continue
+	if f.dns != nil {
+		for _, client := range f.dns.sortClients(domain, option) {
+			fakeServer, ok := client.fakeDNS.(*FakeDNSServer)
+			if !ok || fakeServer == nil {
+				continue
+			}
+			engine := fakeServer.getFakeDNSEngine()
+			if engine == nil {
+				continue
+			}
+			fakeEngine, ok := engine.(dns.FakeDNSEngineRev0)
+			if !ok {
+				return filterIP(engine.GetFakeIPForDomain(domain), option)
+			}
+			return fakeEngine.GetFakeIPForDomain3(domain, IPv4, IPv6)
 		}
-		fakeEngine, ok := fakeServer.fakeDNSEngine.(dns.FakeDNSEngineRev0)
-		if !ok {
-			return filterIP(fakeServer.fakeDNSEngine.GetFakeIPForDomain(domain), option)
-		}
-		return fakeEngine.GetFakeIPForDomain3(domain, IPv4, IPv6)
 	}
 	if f.fakeDefault != nil {
 		return f.fakeDefault.GetFakeIPForDomain3(domain, IPv4, IPv6)

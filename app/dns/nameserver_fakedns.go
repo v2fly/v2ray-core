@@ -5,6 +5,7 @@ package dns
 
 import (
 	"context"
+	"sync"
 
 	core "github.com/v2fly/v2ray-core/v5"
 	"github.com/v2fly/v2ray-core/v5/common/net"
@@ -12,6 +13,7 @@ import (
 )
 
 type FakeDNSServer struct {
+	mu            sync.RWMutex
 	fakeDNSEngine dns.FakeDNSEngine
 }
 
@@ -19,7 +21,16 @@ func NewFakeDNSServer(fakeDNSEngine dns.FakeDNSEngine) *FakeDNSServer {
 	return &FakeDNSServer{fakeDNSEngine: fakeDNSEngine}
 }
 
-func (FakeDNSServer) Name() string {
+func (f *FakeDNSServer) getFakeDNSEngine() dns.FakeDNSEngine {
+	if f == nil {
+		return nil
+	}
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.fakeDNSEngine
+}
+
+func (*FakeDNSServer) Name() string {
 	return "fakedns"
 }
 
@@ -27,18 +38,29 @@ func (f *FakeDNSServer) QueryIP(ctx context.Context, domain string, _ net.IP, op
 	if !opt.FakeEnable {
 		return nil, nil // Returning empty ip record with no error will continue DNS lookup, effectively indicating that this server is disabled.
 	}
-	if f.fakeDNSEngine == nil {
-		if err := core.RequireFeatures(ctx, func(fd dns.FakeDNSEngine) {
-			f.fakeDNSEngine = fd
-		}); err != nil {
-			return nil, newError("Unable to locate a fake DNS Engine").Base(err).AtError()
+	fakeDNSEngine := f.getFakeDNSEngine()
+	if fakeDNSEngine == nil {
+		if v := core.FromContext(ctx); v != nil {
+			if feat := v.GetFeature(dns.FakeDNSEngineType()); feat != nil {
+				if fd, ok := feat.(dns.FakeDNSEngine); ok {
+					f.mu.Lock()
+					if f.fakeDNSEngine == nil {
+						f.fakeDNSEngine = fd
+					}
+					fakeDNSEngine = f.fakeDNSEngine
+					f.mu.Unlock()
+				}
+			}
+		}
+		if fakeDNSEngine == nil {
+			return nil, newError("Unable to locate a fake DNS Engine").AtError()
 		}
 	}
 	var ips []net.Address
-	if fkr0, ok := f.fakeDNSEngine.(dns.FakeDNSEngineRev0); ok {
+	if fkr0, ok := fakeDNSEngine.(dns.FakeDNSEngineRev0); ok {
 		ips = fkr0.GetFakeIPForDomain3(domain, opt.IPv4Enable, opt.IPv6Enable)
 	} else {
-		ips = filterIP(f.fakeDNSEngine.GetFakeIPForDomain(domain), opt)
+		ips = filterIP(fakeDNSEngine.GetFakeIPForDomain(domain), opt)
 	}
 
 	netIP, err := toNetIP(ips)

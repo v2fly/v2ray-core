@@ -218,7 +218,9 @@ func establishFakeDNS(s *DNS, config *Config, nsClientMap map[int]int) error {
 			return nil
 		}
 		if client, ok := client.(dns.ClientWithFakeDNS); ok {
-			return v.AddFeature(client.AsFakeDNSEngine())
+			if engine := client.AsFakeDNSEngine(); engine != nil {
+				return v.AddFeature(engine)
+			}
 		}
 		return nil
 	})
@@ -231,11 +233,17 @@ func (*DNS) Type() interface{} {
 
 // Start implements common.Runnable.
 func (s *DNS) Start() error {
+	if s.fakeDNSEngine != nil {
+		return s.fakeDNSEngine.Start()
+	}
 	return nil
 }
 
 // Close implements common.Closable.
 func (s *DNS) Close() error {
+	if s.fakeDNSEngine != nil {
+		return s.fakeDNSEngine.Close()
+	}
 	return nil
 }
 
@@ -252,6 +260,9 @@ func (s *DNS) AsFakeDNSClient() dns.Client {
 
 // AsFakeDNSEngine implements dns.ClientWithFakeDNS.
 func (s *DNS) AsFakeDNSEngine() dns.FakeDNSEngine {
+	if s == nil || s.fakeDNSEngine == nil {
+		return nil
+	}
 	return s.fakeDNSEngine
 }
 
