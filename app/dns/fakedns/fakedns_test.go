@@ -313,3 +313,158 @@ func TestFakeDNSMultiAddPool(t *testing.T) {
 		runTest(false)
 	})
 }
+
+func TestFakeDNSHolderBeforeStartAndAfterClose(t *testing.T) {
+	fkdns, err := NewFakeDNSHolderConfigOnly(&FakeDnsPool{
+		IpPool:  "198.18.0.0/15",
+		LruSize: 256,
+	})
+	common.Must(err)
+
+	testIP := net.ParseAddress("198.18.0.1")
+
+	// Before Start(): must not panic and must return empty results.
+	assert.Empty(t, fkdns.GetFakeIPForDomain("example.com"))
+	assert.Empty(t, fkdns.GetFakeIPForDomain3("example.com", true, false))
+	assert.Empty(t, fkdns.GetFakeIPForDomain3("example.com", false, true))
+	assert.Equal(t, "", fkdns.GetDomainFromFakeDNS(testIP))
+	assert.False(t, fkdns.IsIPInIPPool(testIP))
+	assert.Equal(t, "", fkdns.GetDomainFromFakeDNS(nil))
+	assert.False(t, fkdns.IsIPInIPPool(nil))
+
+	// After Start(): normal operation.
+	common.Must(fkdns.Start())
+	ips := fkdns.GetFakeIPForDomain3("example.com", true, false)
+	assert.Len(t, ips, 1)
+	assert.True(t, fkdns.IsIPInIPPool(ips[0]))
+	assert.Equal(t, "example.com", fkdns.GetDomainFromFakeDNS(ips[0]))
+
+	// Calling Start() again while running should preserve existing mappings.
+	common.Must(fkdns.Start())
+	assert.Equal(t, "example.com", fkdns.GetDomainFromFakeDNS(ips[0]))
+
+	// After Close(): must not panic and must return empty results.
+	common.Must(fkdns.Close())
+	assert.Empty(t, fkdns.GetFakeIPForDomain("example.com"))
+	assert.Empty(t, fkdns.GetFakeIPForDomain3("example.com", true, false))
+	assert.Equal(t, "", fkdns.GetDomainFromFakeDNS(ips[0]))
+	assert.False(t, fkdns.IsIPInIPPool(ips[0]))
+
+	// Can be restarted after Close().
+	common.Must(fkdns.Start())
+	ips2 := fkdns.GetFakeIPForDomain3("restarted.example.com", true, false)
+	assert.Len(t, ips2, 1)
+	assert.Equal(t, "restarted.example.com", fkdns.GetDomainFromFakeDNS(ips2[0]))
+	common.Must(fkdns.Close())
+}
+
+func TestFakeDNSHolderMultiBeforeStartAndAfterClose(t *testing.T) {
+	// Empty HolderMulti must be safe.
+	empty := &HolderMulti{}
+	assert.True(t, empty.IsEmpty())
+	assert.Empty(t, empty.GetFakeIPForDomain("example.com"))
+	assert.Empty(t, empty.GetFakeIPForDomain3("example.com", true, true))
+	assert.Equal(t, "", empty.GetDomainFromFakeDNS(net.ParseAddress("198.18.0.1")))
+	assert.False(t, empty.IsIPInIPPool(net.ParseAddress("198.18.0.1")))
+
+	fakeMulti, err := NewFakeDNSHolderMulti(&FakeDnsPoolMulti{
+		Pools: []*FakeDnsPool{
+			{IpPool: "198.18.0.0/15", LruSize: 256},
+			{IpPool: "fc00::/18", LruSize: 256},
+		},
+	})
+	common.Must(err)
+
+	ipv4 := net.ParseAddress("198.18.0.1")
+	ipv6 := net.ParseAddress("fc00::1")
+
+	// Before Start(): must not panic.
+	assert.Empty(t, fakeMulti.GetFakeIPForDomain("example.com"))
+	assert.Empty(t, fakeMulti.GetFakeIPForDomain3("example.com", true, false))
+	assert.Empty(t, fakeMulti.GetFakeIPForDomain3("example.com", false, true))
+	assert.Empty(t, fakeMulti.GetFakeIPForDomain3("example.com", true, true))
+	assert.Equal(t, "", fakeMulti.GetDomainFromFakeDNS(ipv4))
+	assert.Equal(t, "", fakeMulti.GetDomainFromFakeDNS(ipv6))
+	assert.False(t, fakeMulti.IsIPInIPPool(ipv4))
+	assert.False(t, fakeMulti.IsIPInIPPool(ipv6))
+
+	// After Start(): both pools work.
+	common.Must(fakeMulti.Start())
+	addrs := fakeMulti.GetFakeIPForDomain3("example.com", true, true)
+	assert.Len(t, addrs, 2)
+	assert.True(t, fakeMulti.IsIPInIPPool(addrs[0]))
+	assert.True(t, fakeMulti.IsIPInIPPool(addrs[1]))
+	assert.Equal(t, "example.com", fakeMulti.GetDomainFromFakeDNS(addrs[0]))
+	assert.Equal(t, "example.com", fakeMulti.GetDomainFromFakeDNS(addrs[1]))
+
+	// After Close(): must not panic.
+	common.Must(fakeMulti.Close())
+	assert.Empty(t, fakeMulti.GetFakeIPForDomain("example.com"))
+	assert.Empty(t, fakeMulti.GetFakeIPForDomain3("example.com", true, false))
+	assert.Empty(t, fakeMulti.GetFakeIPForDomain3("example.com", false, true))
+	assert.Equal(t, "", fakeMulti.GetDomainFromFakeDNS(addrs[0]))
+	assert.Equal(t, "", fakeMulti.GetDomainFromFakeDNS(addrs[1]))
+	assert.False(t, fakeMulti.IsIPInIPPool(addrs[0]))
+	assert.False(t, fakeMulti.IsIPInIPPool(addrs[1]))
+}
+
+func TestFakeDNSHolderLifecycleRace(t *testing.T) {
+	fakeMulti, err := NewFakeDNSHolderMulti(&FakeDnsPoolMulti{
+		Pools: []*FakeDnsPool{
+			{IpPool: "198.18.0.0/15", LruSize: 256},
+			{IpPool: "fc00::/18", LruSize: 256},
+		},
+	})
+	common.Must(err)
+
+	var errg errgroup.Group
+	const iterations = 200
+
+	// Lifecycle goroutine toggling Start/Close concurrently with lookups.
+	errg.Go(func() error {
+		for i := 0; i < iterations; i++ {
+			if err := fakeMulti.Start(); err != nil {
+				return err
+			}
+			if err := fakeMulti.Close(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	// Concurrent lookup goroutines.
+	for g := 0; g < 4; g++ {
+		workerID := g
+		errg.Go(func() error {
+			ip4 := net.ParseAddress("198.18.0.1")
+			ip6 := net.ParseAddress("fc00::1")
+			for i := 0; i < iterations; i++ {
+				domain := "race-" + strconv.Itoa(workerID) + "-" + strconv.Itoa(i%16) + ".example.com"
+				_ = fakeMulti.GetFakeIPForDomain(domain)
+				_ = fakeMulti.GetFakeIPForDomain3(domain, true, false)
+				_ = fakeMulti.GetFakeIPForDomain3(domain, false, true)
+				_ = fakeMulti.GetDomainFromFakeDNS(ip4)
+				_ = fakeMulti.GetDomainFromFakeDNS(ip6)
+				_ = fakeMulti.IsIPInIPPool(ip4)
+				_ = fakeMulti.IsIPInIPPool(ip6)
+			}
+			return nil
+		})
+	}
+
+	// Concurrent AddPool returning existing pool.
+	errg.Go(func() error {
+		for i := 0; i < iterations; i++ {
+			if _, err := fakeMulti.AddPool(&FakeDnsPool{
+				IpPool:  "198.18.0.0/15",
+				LruSize: 256,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+
+	assert.NoError(t, errg.Wait())
+}

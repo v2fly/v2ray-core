@@ -19,7 +19,7 @@ import (
 type Holder struct {
 	domainToIP cache.Lru
 	nextIP     *big.Int
-	mu         *sync.Mutex
+	mu         sync.RWMutex
 
 	ipRange *gonet.IPNet
 
@@ -27,16 +27,29 @@ type Holder struct {
 }
 
 func (fkdns *Holder) IsIPInIPPool(ip net.Address) bool {
-	if ip.Family().IsDomain() {
+	if fkdns == nil || ip == nil || !ip.Family().IsIP() {
+		return false
+	}
+	fkdns.mu.RLock()
+	defer fkdns.mu.RUnlock()
+	if fkdns.ipRange == nil {
 		return false
 	}
 	return fkdns.ipRange.Contains(ip.IP())
 }
 
 func (fkdns *Holder) GetFakeIPForDomain3(domain string, ipv4, ipv6 bool) []net.Address {
+	if fkdns == nil {
+		return nil
+	}
+	fkdns.mu.Lock()
+	defer fkdns.mu.Unlock()
+	if fkdns.ipRange == nil || fkdns.domainToIP == nil || fkdns.nextIP == nil {
+		return nil
+	}
 	isIPv6 := fkdns.ipRange.IP.To4() == nil
 	if (isIPv6 && ipv6) || (!isIPv6 && ipv4) {
-		return fkdns.GetFakeIPForDomain(domain)
+		return fkdns.getFakeIPForDomainLocked(domain)
 	}
 	return []net.Address{}
 }
@@ -46,17 +59,29 @@ func (*Holder) Type() interface{} {
 }
 
 func (fkdns *Holder) Start() error {
-	if fkdns.config != nil && fkdns.config.IpPool != "" && fkdns.config.LruSize != 0 {
+	if fkdns == nil {
+		return nil
+	}
+	fkdns.mu.Lock()
+	defer fkdns.mu.Unlock()
+	if fkdns.ipRange != nil && fkdns.domainToIP != nil && fkdns.nextIP != nil {
+		return nil
+	}
+	if fkdns.config != nil && fkdns.config.IpPool != "" && fkdns.config.LruSize > 0 {
 		return fkdns.initializeFromConfig()
 	}
 	return newError("invalid fakeDNS setting")
 }
 
 func (fkdns *Holder) Close() error {
+	if fkdns == nil {
+		return nil
+	}
+	fkdns.mu.Lock()
+	defer fkdns.mu.Unlock()
 	fkdns.domainToIP = nil
 	fkdns.nextIP = nil
 	fkdns.ipRange = nil
-	fkdns.mu = nil
 	return nil
 }
 
@@ -75,7 +100,7 @@ func NewFakeDNSHolder() (*Holder, error) {
 }
 
 func NewFakeDNSHolderConfigOnly(conf *FakeDnsPool) (*Holder, error) {
-	return &Holder{nil, nil, nil, nil, conf}, nil
+	return &Holder{config: conf}, nil
 }
 
 func (fkdns *Holder) initializeFromConfig() error {
@@ -99,20 +124,51 @@ func (fkdns *Holder) initialize(ipPoolCidr string, lruSize int) error {
 
 	ones, bits := ipRange.Mask.Size()
 	rooms := bits - ones
+	if lruSize <= 0 {
+		return newError("invalid LRU size").AtError()
+	}
 	if math.Log2(float64(lruSize)) >= float64(rooms) {
 		return newError("LRU size is bigger than subnet size").AtError()
 	}
 	fkdns.domainToIP = cache.NewLru(lruSize)
 	fkdns.ipRange = ipRange
 	fkdns.nextIP = currentIP
-	fkdns.mu = new(sync.Mutex)
 	return nil
+}
+
+func (fkdns *Holder) getIPRange() (*gonet.IPNet, bool, error) {
+	if fkdns == nil {
+		return nil, false, newError("invalid fakeDNS setting")
+	}
+	fkdns.mu.RLock()
+	defer fkdns.mu.RUnlock()
+	if fkdns.ipRange != nil {
+		return fkdns.ipRange, true, nil
+	}
+	if fkdns.config == nil {
+		return nil, false, newError("invalid fakeDNS setting")
+	}
+	_, ipRange, err := gonet.ParseCIDR(fkdns.config.IpPool)
+	if err != nil {
+		return nil, false, err
+	}
+	return ipRange, false, nil
 }
 
 // GetFakeIPForDomain checks and generate a fake IP for a domain name
 func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
+	if fkdns == nil {
+		return nil
+	}
 	fkdns.mu.Lock()
 	defer fkdns.mu.Unlock()
+	if fkdns.ipRange == nil || fkdns.domainToIP == nil || fkdns.nextIP == nil {
+		return nil
+	}
+	return fkdns.getFakeIPForDomainLocked(domain)
+}
+
+func (fkdns *Holder) getFakeIPForDomainLocked(domain string) []net.Address {
 	if v, ok := fkdns.domainToIP.Get(domain); ok {
 		return []net.Address{v.(net.Address)}
 	}
@@ -136,7 +192,15 @@ func (fkdns *Holder) GetFakeIPForDomain(domain string) []net.Address {
 
 // GetDomainFromFakeDNS checks if an IP is a fake IP and have corresponding domain name
 func (fkdns *Holder) GetDomainFromFakeDNS(ip net.Address) string {
-	if !ip.Family().IsIP() || !fkdns.ipRange.Contains(ip.IP()) {
+	if fkdns == nil || ip == nil || !ip.Family().IsIP() {
+		return ""
+	}
+	fkdns.mu.RLock()
+	defer fkdns.mu.RUnlock()
+	if fkdns.ipRange == nil || fkdns.domainToIP == nil {
+		return ""
+	}
+	if !fkdns.ipRange.Contains(ip.IP()) {
 		return ""
 	}
 	if k, ok := fkdns.domainToIP.GetKeyFromValue(ip); ok {
@@ -146,13 +210,16 @@ func (fkdns *Holder) GetDomainFromFakeDNS(ip net.Address) string {
 }
 
 type HolderMulti struct {
+	mu      sync.RWMutex
 	holders []*Holder
 }
 
 func (h *HolderMulti) IsIPInIPPool(ip net.Address) bool {
-	if ip.Family().IsDomain() {
+	if h == nil || ip == nil || !ip.Family().IsIP() {
 		return false
 	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	for _, v := range h.holders {
 		if v.IsIPInIPPool(ip) {
 			return true
@@ -162,6 +229,11 @@ func (h *HolderMulti) IsIPInIPPool(ip net.Address) bool {
 }
 
 func (h *HolderMulti) GetFakeIPForDomain3(domain string, ipv4, ipv6 bool) []net.Address {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	var ret []net.Address
 	for _, v := range h.holders {
 		ret = append(ret, v.GetFakeIPForDomain3(domain, ipv4, ipv6)...)
@@ -170,6 +242,11 @@ func (h *HolderMulti) GetFakeIPForDomain3(domain string, ipv4, ipv6 bool) []net.
 }
 
 func (h *HolderMulti) GetFakeIPForDomain(domain string) []net.Address {
+	if h == nil {
+		return nil
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	var ret []net.Address
 	for _, v := range h.holders {
 		ret = append(ret, v.GetFakeIPForDomain(domain)...)
@@ -178,6 +255,11 @@ func (h *HolderMulti) GetFakeIPForDomain(domain string) []net.Address {
 }
 
 func (h *HolderMulti) GetDomainFromFakeDNS(ip net.Address) string {
+	if h == nil || ip == nil || !ip.Family().IsIP() {
+		return ""
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	for _, v := range h.holders {
 		if domain := v.GetDomainFromFakeDNS(ip); domain != "" {
 			return domain
@@ -187,25 +269,32 @@ func (h *HolderMulti) GetDomainFromFakeDNS(ip net.Address) string {
 }
 
 func (h *HolderMulti) IsEmpty() bool {
+	if h == nil {
+		return true
+	}
+	h.mu.RLock()
+	defer h.mu.RUnlock()
 	return len(h.holders) == 0
 }
 
 func (h *HolderMulti) AddPool(poolConfig *FakeDnsPool) (*Holder, error) {
+	if h == nil || poolConfig == nil {
+		return nil, newError("invalid fakeDNS setting")
+	}
 	_, newIPRange, err := gonet.ParseCIDR(poolConfig.IpPool)
 	if err != nil {
 		return nil, err
 	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	running := false
 	for _, v := range h.holders {
-		var ipRange *gonet.IPNet
-		if v.ipRange != nil {
-			ipRange = v.ipRange
+		ipRange, holderRunning, err := v.getIPRange()
+		if err != nil {
+			return nil, err
+		}
+		if holderRunning {
 			running = true
-		} else {
-			_, ipRange, err = gonet.ParseCIDR(v.config.IpPool)
-			if err != nil {
-				return nil, err
-			}
 		}
 		if ipRange.String() == newIPRange.String() {
 			return v, nil
@@ -228,7 +317,13 @@ func (h *HolderMulti) AddPool(poolConfig *FakeDnsPool) (*Holder, error) {
 }
 
 func (h *HolderMulti) AddPoolMulti(poolMultiConfig *FakeDnsPoolMulti) (*HolderMulti, error) {
+	if h == nil {
+		return nil, newError("invalid fakeDNS setting")
+	}
 	holderMulti := &HolderMulti{}
+	if poolMultiConfig == nil {
+		return holderMulti, nil
+	}
 	for _, poolConfig := range poolMultiConfig.Pools {
 		pool, err := h.AddPool(poolConfig)
 		if err != nil {
@@ -244,6 +339,11 @@ func (h *HolderMulti) Type() interface{} {
 }
 
 func (h *HolderMulti) Start() error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	for _, v := range h.holders {
 		if err := v.Start(); err != nil {
 			return newError("Cannot start all fake dns pools").Base(err)
@@ -253,6 +353,11 @@ func (h *HolderMulti) Start() error {
 }
 
 func (h *HolderMulti) Close() error {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
 	for _, v := range h.holders {
 		if err := v.Close(); err != nil {
 			return newError("Cannot close all fake dns pools").Base(err)
@@ -262,6 +367,9 @@ func (h *HolderMulti) Close() error {
 }
 
 func (h *HolderMulti) createHolderGroups(conf *FakeDnsPoolMulti) error {
+	if conf == nil {
+		return nil
+	}
 	for _, pool := range conf.Pools {
 		_, err := h.AddPool(pool)
 		if err != nil {
