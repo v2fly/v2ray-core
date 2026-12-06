@@ -1,7 +1,15 @@
 package core_test
 
 import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	gonet "net"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -89,4 +97,73 @@ func TestV2RayClose(t *testing.T) {
 	server, err := StartInstance(FormatProtobuf, cfgBytes)
 	common.Must(err)
 	server.Close()
+}
+
+func TestStartInstanceJSONDokodemoUnixSocket(t *testing.T) {
+	echoLn, err := gonet.Listen("tcp", "127.0.0.1:0")
+	common.Must(err)
+	defer echoLn.Close()
+
+	go func() {
+		for {
+			conn, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(c gonet.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(conn)
+		}
+	}()
+
+	dir, err := os.MkdirTemp("", "v2ds")
+	common.Must(err)
+	defer os.RemoveAll(dir)
+	sockPath := filepath.Join(dir, "in.sock")
+
+	sockPathJSON, err := json.Marshal(sockPath)
+	common.Must(err)
+	echoPort := echoLn.Addr().(*gonet.TCPAddr).Port
+
+	cfgJSON := fmt.Sprintf(`{
+		"log": {"loglevel": "warning"},
+		"inbounds": [
+			{
+				"protocol": "dokodemo-door",
+				"listen": %s,
+				"port": 12345,
+				"settings": {"address": "127.0.0.1", "port": %d, "network": "tcp"},
+				"sniffing": {"enabled": false}
+			}
+		],
+		"outbounds": [
+			{"tag": "direct", "protocol": "freedom"}
+		]
+	}`, sockPathJSON, echoPort)
+
+	server, err := StartInstance(FormatJSON, []byte(cfgJSON))
+	if err != nil {
+		t.Fatalf("StartInstance failed: %v", err)
+	}
+	defer server.Close()
+
+	conn, err := gonet.DialTimeout("unix", sockPath, 2*time.Second)
+	if err != nil {
+		t.Fatalf("failed to dial unix socket %q: %v", sockPath, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+
+	payload := []byte("issue 3848 regression check")
+	if _, err := conn.Write(payload); err != nil {
+		t.Fatalf("failed to write payload: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(conn, got); err != nil {
+		t.Fatalf("failed to read response: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("echo mismatch: got %q, want %q", got, payload)
+	}
 }
