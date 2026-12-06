@@ -88,7 +88,7 @@ func NewAlwaysOnInboundHandler(ctx context.Context, tag string, receiverConfig *
 		mss.SocketSettings.ReceiveOriginalDestAddress = true
 	}
 	if pr == nil {
-		if net.HasNetwork(nl, net.Network_UNIX) {
+		if net.HasNetwork(nl, net.Network_UNIX) || (net.HasNetwork(nl, net.Network_TCP) && (address.Family().IsDomain() || mss.ProtocolName == "domainsocket")) {
 			newError("creating unix domain socket worker on ", address).AtDebug().WriteToLog()
 
 			worker := &dsWorker{
