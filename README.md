@@ -42,3 +42,7 @@ This repo relies on the following third-party projects:
 - For testing only:
   - [miekg/dns](https://github.com/miekg/dns)
   - [h12w/socks](https://github.com/h12w/socks)
+
+## Related MCP server
+
+- [CISA KEV and NVD CVE Vulnerability MCP](https://mcpstamp.com/free-servers/cisa-kev-nvd-cve-vulnerability-mcp/) lets AI agents search known exploited vulnerabilities and NVD CVE records without API keys.
