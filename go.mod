@@ -46,7 +46,7 @@ require (
 	github.com/xtaci/smux v1.5.62
 	go.starlark.net v0.0.0-20261021141710-4f4267fb140d
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/net v0.63.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.50.0
