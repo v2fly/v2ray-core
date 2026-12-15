@@ -33,13 +33,13 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     steps:
       - name: Checkout codebase
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v7
+        uses: actions/setup-go@v7.1.0
         with:
           go-version-file: ./go.mod
           cache-dependency-path: ./go.sum
@@ -55,7 +55,7 @@ jobs:
           go test ./... -v -timeout=1h -coverprofile=coverage.out -covermode=atomic
 
       - name: Upload coverage to Codecov
-        uses: codecov/codecov-action@v7
+        uses: codecov/codecov-action@v7.1.1
         if: runner.os == 'Linux' && env.CODECOV_TOKEN != ''
         with:
           slug: ${{ github.repository }}
