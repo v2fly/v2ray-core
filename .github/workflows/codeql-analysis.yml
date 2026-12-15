@@ -10,6 +10,12 @@ on:
       - "**/*.md"
       - "**/*.txt"
 
+permissions:
+  actions: read
+  contents: read
+  # upload of the CodeQL results to code scanning
+  security-events: write
+
 jobs:
   analyze:
     runs-on: ubuntu-latest
@@ -21,6 +27,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
