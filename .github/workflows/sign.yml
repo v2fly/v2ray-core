@@ -4,12 +4,18 @@ on:
   release:
     types: [released]
 
+permissions:
+  # requestsign.sh uploads the signed Release file to the release
+  contents: write
+
 jobs:
   sign:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout default branch
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Grant it execution permission
         run: |
